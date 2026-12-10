@@ -23,7 +23,7 @@
 - **Consequence:** the per-phase values in the GUI/VRM are estimates, not measurements. If the source ever delivers per-phase values, use them.
 
 ### D3: Invalidation like Victron: empty array, dynamic paths only
-- **Decision:** invalid = `[]int32{}` on value and text; only the 19 dynamic paths are invalidated; the static paths stay valid.
+- **Decision:** invalid = `[]int32{}` as value and `---` as text (like `vedbus`; up to v1.0.1 the text was `[]int32{}` too); only the 19 dynamic paths are invalidated; the static paths stay valid.
 - **Why:** this is what Victron's own services do (`vedbus`); the earlier `nil` and `""` were replaced to match it. Static identity paths stay valid as in Victron's services, so the device stays known while it has no data.
 - **History:** `d2d6736`, `0eae967`, `c8c3075`.
 

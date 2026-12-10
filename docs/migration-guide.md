@@ -6,8 +6,8 @@ This guide is independent of the target (rewrite, another language or library, m
 
 | # | Invariant | Where |
 |---|---|---|
-| I1 | D-Bus service name `com.victronenergy.grid.cgwacs_vzTWO` on the system bus, interface `com.victronenergy.BusItem` with `GetValue`/`GetText` and `PropertiesChanged` | [dbus-contract.md](dbus-contract.md) |
-| I2 | All 13 static paths with the same values (especially `/DeviceInstance 30`, `/ProductId 45058`, `/DeviceType 71`, `/Position 0`); they stay valid while the dynamic values are invalid | [dbus-contract.md](dbus-contract.md#static-paths-identity) |
+| I1 | D-Bus service name `com.victronenergy.grid.cgwacs_vzTWO` on the system bus, interface `com.victronenergy.BusItem` with `GetValue`/`GetText` and `PropertiesChanged` on every path, and `GetItems`/`GetValue`/`ItemsChanged` on `/` (needed by dbus-flashmq, i.e. MQTT and gui-v2) | [dbus-contract.md](dbus-contract.md) |
+| I2 | All 14 static paths with the same values (especially `/DeviceInstance 30`, `/ProductId 45058`, `/DeviceType 71`, `/Position 0`, `/NrOfPhases 3`); they stay valid while the dynamic values are invalid | [dbus-contract.md](dbus-contract.md#static-paths-identity) |
 | I3 | All 19 dynamic paths with the same units, value type `double`, and the same computation from the input (signs: import positive, export negative) | [dbus-contract.md](dbus-contract.md#dynamic-paths-measurements) |
 | I4 | Invalid = empty array on value and text; dynamic paths start invalid | [dbus-contract.md](dbus-contract.md#invalid-values) |
 | I5 | No stale values: invalidate after at most 10 s without a valid message | D4 |
@@ -34,21 +34,21 @@ Decide for each one whether the migration fixes it or deliberately keeps it. **F
 
 | # | Severity | Issue | Where | Proposal |
 |---|---|---|---|---|
-| K1 | High | **Data race on `victronValues`:** written by the dispatcher, read by godbus handlers, without a lock. Go can abort with `fatal error: concurrent map read and map write`; the supervisor then restarts after 10 s. | `victronDbusClient.go` | Guard with `sync.RWMutex`, or use godbus `prop`/a single owner goroutine. Verify with `go test -race` (needs CGO). |
-| K2 | Medium | **Invalidation doesn't update `victronValues`:** after the watchdog fires, `PropertiesChanged` says invalid, but `GetValue` still returns the last value. | `invalidateData` | Also set the stored value and text to `[]int32{}`. |
+| K1 | ~~High~~ fixed | **Data race on `victronValues`:** written by the dispatcher, read by godbus handlers, without a lock. Go can abort with `fatal error: concurrent map read and map write`; the supervisor then restarts after 10 s. | `victronDbusClient.go` | Guard with `sync.RWMutex`, or use godbus `prop`/a single owner goroutine. Verify with `go test -race` (needs CGO). |
+| K2 | ~~Medium~~ fixed | **Invalidation doesn't update `victronValues`:** after the watchdog fires, `PropertiesChanged` says invalid, but `GetValue` still returns the last value. | `invalidateData` | Also set the stored value and text to `[]int32{}`. |
 | K3 | Medium | **Valid JSON with missing fields counts as a message:** e.g. `{}` resets the watchdog and publishes power 0 and energy 0. | `runMqttSession` | Require the fields (pointer fields or a check), drop the message otherwise. |
-| K4 | Low | **Integer division of the phase power:** `float64(ActualPower / 3)`, so `-421 W` gives `-140 W` per phase (sum `-420`). `/Ac/Power` itself is exact. | `pushSmartmeterData` | `float64(ActualPower) / 3`. Changes the per-phase values slightly (I3). |
+| K4 | ~~Low~~ fixed | **Integer division of the phase power:** `float64(ActualPower / 3)`, so `-421 W` gives `-140 W` per phase (sum `-420`). `/Ac/Power` itself is exact. | `pushSmartmeterData` | `float64(ActualPower) / 3`. Changes the per-phase values slightly (I3). |
 | K5 | Low | `UnixTime` parses milliseconds wrong: `time.Unix(ts/1000, ts%1000)` uses the remainder as nanoseconds. The value isn't used. | `vz_mqtt_client.go` | `time.UnixMilli(ts)`, or drop the field. |
 | K6 | Low | `/Connected` stays `1` while the data is invalid. | static paths | Check what Victron's own meter drivers do before changing it. |
 | K7 | Low | `GetValue`/`GetText` of an unknown path return an empty variant instead of an error. Only registered paths are exported, so it can't happen today. | `objectpath` methods | Keep in mind when changing path tables. |
 | K8 | Low | `--password` is visible in `ps` (D9). | flags | Environment variable or file if authentication is ever used. |
-| K9 | Info | No `GetItems`/`ItemsChanged` on `/`. Works with the current Venus OS; newer Victron services implement it. | | Check against the Venus OS version on the target. |
+| K9 | ~~High~~ fixed | No `GetItems`/`ItemsChanged` on `/`. D-Bus consumers (systemcalc, GUI v1, VRM logger) worked, but **`dbus-flashmq` discovers services only via `GetItems` on `/`** and gives up on any error other than `UnknownMethod` (godbus answered `UnknownInterface`). So the meter never appeared on MQTT, and gui-v2 in the browser (WASM, MQTT-based) showed `--` for the grid. | `victronDbusClient.go` | Implemented root `GetItems`/`GetValue`, `ItemsChanged`, full introspection tree, `/NrOfPhases`. |
 | K10 | Info | The restart cost is ~10–15 s of no grid meter (`sleep 10` in `startup.sh`). | `startup.sh` | Shorter sleep, or Venus OS's own service supervision instead of the shell loop. |
 | K11 | Info | Release tags of this module are v1.x. A v2+ tag needs the module path suffix `/v2` for the build-info version fallback. | `go.mod` | Only relevant without ldflags. |
 
 ### Details of the open findings
 
-Found on 2026-10-25 while writing this documentation; not fixed in v1.0.1.
+Found on 2026-10-25 while writing this documentation; not fixed in v1.0.1. K1 and K2 are fixed on branch `fix/dbus-root-getitems` (not released yet); their details below describe the code up to v1.0.1.
 
 #### K1: concurrent access to `victronValues` (high)
 
@@ -77,11 +77,11 @@ Automated (existing tests, extend for the new implementation):
 
 - MQTT session against a fake broker: message forwarded, return on connection loss, return on server DISCONNECT, credentials only when set (`vz_mqtt_client_test.go`).
 - Syslog format and UDP delivery (`syslog_test.go`); version resolution (`version_test.go`).
-- **Add:** the D-Bus path table and computations for a fixed input (golden values for all 32 paths, including invalid states).
+- **Add:** the D-Bus path table and computations for a fixed input (golden values for all 33 paths, including invalid states).
 
 On the Venus (or a Venus OS test device), compare the old and the new service with the same input:
 
-1. `dbus-spy`, or `dbus -y com.victronenergy.grid.cgwacs_vzTWO <path> GetValue` for every path: same paths, same types, same static values. (`/` itself isn't exported, see K9.)
+1. `dbus-spy`, or `dbus -y com.victronenergy.grid.cgwacs_vzTWO <path> GetValue` for every path: same paths, same types, same static values; `GetItems` on `/` returns all paths (K9).
 2. `/Ac/Power` follows the meter; the sign matches import/export in the GUI.
 3. Stop the publisher (or block the topic): after ≤ 10 s, all dynamic paths are invalid; static paths stay valid; the GUI shows the meter without values.
 4. Restart the broker: `connection lost`, reconnect after 5 s, values come back without restarting the process.

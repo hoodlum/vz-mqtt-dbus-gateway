@@ -38,7 +38,7 @@ Payloads that aren't valid JSON are dropped silently. Valid JSON with missing fi
 |---|---|
 | `main.go` | Flags, logging setup, startup order, dispatcher goroutine, MQTT retry loop, watchdog wiring, signal handling |
 | `vz_mqtt_client.go` | MQTT session: dial, connect, subscribe, receive, JSON decode, detect connection loss; `SmartMeterData` and `UnixTime` |
-| `victronDbusClient.go` | D-Bus side: path table and initial values, name registration, export of `com.victronenergy.BusItem`, `PropertiesChanged` signals, invalidation |
+| `victronDbusClient.go` | D-Bus side: path table and initial values, name registration, export of `com.victronenergy.BusItem` on every path and on `/` (`GetItems`), introspection tree, `ItemsChanged`/`PropertiesChanged` signals, invalidation |
 | `watchdog.go` | Timer that fires when no message arrived within the interval (`time.AfterFunc`, reset per message) |
 | `syslog.go` | logrus hook that sends RFC 5424 messages over UDP with microsecond UTC timestamps |
 | `version.go` | `version`/`commit`/`date` (set via `-ldflags`), fallback from the embedded build info, `versionString()` |
@@ -47,16 +47,16 @@ Payloads that aren't valid JSON are dropped silently. Valid JSON with missing fi
 | `.goreleaser.yaml`, `.github/workflows/ci.yml` | Release build and CI, see [operations.md](operations.md) |
 | `bin/startup.sh` | Example of the restart loop. **Outdated**; the copy on the Venus is the one that's used. |
 
-There is a single `main` package and no internal package structure. State lives in package-level variables (`victronValues`, `basicPaths`, `updatingPaths`, `version`, …).
+There is a single `main` package and no internal package structure. State lives in package-level variables (`store` with `storeMu`, `basicPaths`, `updatingPaths`, `version`, …).
 
 ## Data flow
 
 ```
 paho read loop ──Router──> msgChan ──> runMqttSession ──json──> messages ──> dispatcher ──> pushSmartmeterData ──> D-Bus signals
- (paho goroutine)        (unbuffered)  (MQTT goroutine)       (unbuffered) (goroutine)   │                       + victronValues
+ (paho goroutine)        (unbuffered)  (MQTT goroutine)       (unbuffered) (goroutine)   │                       + store (locked)
                                                                                          └─> watchdog.ResetWatchdog()
 
-D-Bus GetValue/GetText calls (godbus goroutines) ──> read victronValues
+D-Bus GetValue/GetText/GetItems calls (godbus goroutines) ──> read store (read lock)
 ```
 
 Per message, `pushSmartmeterData` sets all 19 dynamic paths:
@@ -64,14 +64,14 @@ Per message, `pushSmartmeterData` sets all 19 dynamic paths:
 | Path | Value |
 |---|---|
 | `/Ac/Power` | `power16_7_0` |
-| `/Ac/L1..L3/Power` | `power16_7_0 / 3` (integer division, then float) |
+| `/Ac/L1..L3/Power` | `power16_7_0 / 3` (float division) |
 | `/Ac/L1..L3/Current` | `(power / 3) / 230` |
 | `/Ac/L1..L3/Voltage` | fixed `230` |
 | `/Ac/Energy/Forward`, `/Ac/Energy/Reverse` | `energy1_8_1 / 1000`, `energy2_8_0 / 1000` (kWh) |
 | `/Ac/L1..L3/Energy/Forward`, `/Reverse` | the energy split into thirds (kWh) |
 | `/Ac/Frequency` | fixed `50` |
 
-Each update stores the value in `victronValues` (answers `GetValue`/`GetText`) and emits `com.victronenergy.BusItem.PropertiesChanged` with `{"Value": v, "Text": "%.2f<unit>"}` on the path.
+Each update stores the value in `store` (answers `GetValue`/`GetText`/`GetItems`). Per message, the gateway emits one `com.victronenergy.BusItem.ItemsChanged` on `/` with all changed paths, plus one `PropertiesChanged` per path, each with `{"Value": v, "Text": "%.2f<unit>"}`.
 
 Both channels are unbuffered. If D-Bus emits are slow, back pressure goes up to the paho read loop. There's no queue and no backlog, so the newest value always wins.
 
@@ -86,7 +86,7 @@ Both channels are unbuffered. If D-Bus emits are slow, back pressure goes up to 
 | watchdog timer | `time.AfterFunc` | After 10 s without a message: `invalidateData`, and with `--force-exit` `os.Exit(1)` |
 | godbus handlers | `dbus.SystemBus()` | Serve `GetValue`/`GetText`/`Introspect` for exported paths |
 
-`victronValues` is written by the dispatcher and read by godbus handlers **without a lock**; see the known issues.
+`store` is written by the dispatcher and the watchdog and read by godbus handlers; every access goes through `storeMu` (`sync.RWMutex`, fixes K1).
 
 ## Lifecycle
 
@@ -96,7 +96,7 @@ Both channels are unbuffered. If D-Bus emits are slow, back pressure goes up to 
 2. Set up logging (level, microsecond format), and syslog if `--syslog` is set. A syslog failure only logs a warning.
 3. Log `Gateway: starting <versionString>`.
 4. Connect to the D-Bus system bus. Failure → `log.Fatal` (exit 1).
-5. `initDbus`: build the path table (dynamic paths start **invalid**), request the name `com.victronenergy.grid.cgwacs_vzTWO` with `DoNotQueue`, and export all paths. If the name is taken → `log.Panic` (exit 2). With `--publish_statics`, emit `PropertiesChanged` once for every static path.
+5. `initDbus`: build the path table (dynamic paths start **invalid**), export all paths, the root object `/` and the introspection tree, **then** request the name `com.victronenergy.grid.cgwacs_vzTWO` with `DoNotQueue` (dbus-flashmq calls `GetItems` as soon as the name appears and never retries). If the name is taken → `log.Panic` (exit 2). With `--publish_statics`, emit the static paths once (`ItemsChanged` + `PropertiesChanged`).
 6. Start the watchdog (10 s).
 7. Start the dispatcher and the MQTT loop.
 8. Wait for SIGINT/SIGTERM/SIGQUIT.

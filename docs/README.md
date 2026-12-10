@@ -37,14 +37,14 @@ smart meter ──> (publisher, not in this repo) ──MQTT──> vz-mqtt-dbus
 | Runtime | `/data/rc.local` → `/data/vz-mqtt-dbus-gateway/startup.sh` (restart loop) → binary |
 | Release | Git tag `vX.Y.Z` → GitHub Actions → GoReleaser v2 → GitHub release with tarballs and `checksums.txt` |
 
-## Open findings (2026-10-25)
+## Open findings (2026-10-25, updated 2026-12-10)
 
-Found while writing this documentation. **None of them is fixed yet.** The owner hasn't decided whether they go into a v1.0.2 or into the migration. Details, evidence and proposed fixes: [migration-guide.md](migration-guide.md#details-of-the-open-findings).
+Found while writing this documentation. K1 and K2 are fixed on branch `fix/dbus-root-getitems` (not released yet), together with K4 and K9 (grid meter missing on MQTT / gui-v2). K3 is still open. Details, evidence and proposed fixes: [migration-guide.md](migration-guide.md#details-of-the-open-findings).
 
 | # | Severity | Finding | Effect on ESS |
 |---|---|---|---|
-| K1 | High | The D-Bus value store `victronValues` is read and written concurrently without a lock (confirmed: godbus serves every call in its own goroutine). | Go can abort the process (`fatal error: concurrent map read and map write`). The grid meter is gone until `startup.sh` restarts it after 10 s. |
-| K2 | Medium | Invalidation only emits `PropertiesChanged`; the stored values stay. | A consumer that reads `GetValue` after the watchdog fired gets the last real value instead of "invalid". |
+| K1 | ~~High~~ fixed | The D-Bus value store `victronValues` is read and written concurrently without a lock (confirmed: godbus serves every call in its own goroutine). | Go can abort the process (`fatal error: concurrent map read and map write`). The grid meter is gone until `startup.sh` restarts it after 10 s. |
+| K2 | ~~Medium~~ fixed | Invalidation only emits `PropertiesChanged`; the stored values stay. | A consumer that reads `GetValue` after the watchdog fired gets the last real value instead of "invalid". |
 | K3 | Medium | Valid JSON with missing fields (e.g. `{}`) counts as a message. | The watchdog is reset and 0 W / 0 kWh are published instead of "invalid". |
 
 Not verified on the Venus (taken from the first handover, 2026-10-10):

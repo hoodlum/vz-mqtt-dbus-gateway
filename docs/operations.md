@@ -9,7 +9,7 @@
 | `--qos` | `0` | default | Subscription QoS |
 | `--clientid` | `vz-mqtt-dbus-bridge` | `vz-mqtt-dbus-gateway` | MQTT client ID. Must be unique on the broker; a second client with the same ID kicks the first one off. |
 | `--username`, `--password` | empty | not set | Broker credentials, only sent when set (fixed in v1.0.1) |
-| `--publish_statics` | `false` | `true` | Emit `PropertiesChanged` once for every static D-Bus path after startup |
+| `--publish_statics` | `false` | `true` | Emit the static D-Bus paths once after startup (`ItemsChanged` on `/` and `PropertiesChanged` per path) |
 | `--force-exit` | `false` | not set | Exit with status 1 when the watchdog fires. Not needed since v1.0.1. |
 | `--syslog` | empty | `192.168.178.3:514` | Forward logs as RFC 5424 over UDP |
 | `--log-level` | `$LOG_LEVEL`, else `info` | default | `debug`, `info`, `warn`, `error`, `fatal`, `panic`; invalid values fall back to `info` |
