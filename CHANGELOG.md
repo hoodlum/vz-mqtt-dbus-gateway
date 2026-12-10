@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased
+
+### Fixes
+- The grid meter now shows up on the Venus MQTT broker, and with it in gui-v2 in the browser (which showed `--` W), Node-RED and Home Assistant via Venus MQTT. `dbus-flashmq` discovers a service only through `GetItems` on `/`, which the gateway didn't implement. The root object `/` now has `GetItems`, `GetValue` and the `ItemsChanged` signal (like Victron's `vedbus`). All objects are exported before the D-Bus name is requested, because dbus-flashmq asks only once.
+- No more possible crash (`concurrent map read and map write`) when D-Bus clients read values while a message is processed: the value store is locked.
+- After the watchdog fires, `GetValue`/`GetItems` report invalid as well, not just the signals. The text of an invalid value is `---` (was an empty array), like Victron's services.
+- The per-phase power is divided as a float: 601 W gives 3 × 200.33 W (was 3 × 200 W). `/Ac/Power` is unchanged.
+- `SetValue` is implemented and always refuses (`-1`); it was declared but missing.
+
+### Features
+- New static path `/NrOfPhases` = 3 (used by gui-v2).
+- The whole object tree can be introspected (`/`, `/Ac`, `/Ac/L1`, …), so `dbus-spy` and `dbus -y` can walk it.
+
 ## v1.0.1 (2026-10-10)
 
 ### Fixes

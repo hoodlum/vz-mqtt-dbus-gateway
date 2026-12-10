@@ -3,17 +3,19 @@ package main
 import (
 	"fmt"
 	"os"
+	"sort"
 	"strings"
+	"sync"
 
 	"github.com/godbus/dbus/v5"
 	"github.com/godbus/dbus/v5/introspect"
 	log "github.com/sirupsen/logrus"
 )
 
-type objectpath string
+const busItemIface = "com.victronenergy.BusItem"
 
-const intro = `
-<node>
+// Leaf objects (one per value path), the interface of Victron's vedbus VeDbusItemExport.
+const introLeaf = `
    <interface name="com.victronenergy.BusItem">
     <signal name="PropertiesChanged">
       <arg type="a{sv}" name="properties" />
@@ -28,28 +30,113 @@ const intro = `
     <method name="GetValue">
       <arg direction="out" type="v" />
     </method>
-    </interface>` + introspect.IntrospectDataString + `</node> `
+    </interface>`
+
+// Root object "/", the interface of Victron's vedbus VeDbusRootExport.
+// dbus-flashmq (MQTT, gui-v2, VRM remote console, Node-RED, HA) discovers a
+// service ONLY via GetItems on "/" and then follows ItemsChanged/PropertiesChanged.
+const introRoot = `
+   <interface name="com.victronenergy.BusItem">
+    <signal name="ItemsChanged">
+      <arg type="a{sa{sv}}" name="changes" />
+    </signal>
+    <method name="GetItems">
+      <arg direction="out" type="a{sa{sv}}" />
+    </method>
+    <method name="GetValue">
+      <arg direction="out" type="v" />
+    </method>
+    </interface>`
+
+type objectpath string
+
+// item is one D-Bus value with its text representation.
+type item struct {
+	value dbus.Variant
+	text  dbus.Variant
+}
+
+// store holds all published values. It is read from godbus' method-call
+// goroutines and written from the dispatcher/watchdog goroutines, so it
+// must be guarded (a plain map here can panic with "concurrent map read and
+// map write").
+var (
+	storeMu sync.RWMutex
+	store   = map[objectpath]item{}
+)
 
 var basicPaths, updatingPaths []dbus.ObjectPath
 
-var victronValues = map[int]map[objectpath]dbus.Variant{
-	// 0: This will be used to store the VALUE variant
-	0: {},
-	// 1: This will be used to store the STRING variant
-	1: {},
+var (
+	invalidVariant = dbus.MakeVariant([]int32{}) // Victron convention for "no value": Value = []
+	invalidText    = dbus.MakeVariant("---")     // ... and Text = "---" (like vedbus)
+)
+
+func setItem(path objectpath, value, text dbus.Variant) {
+	storeMu.Lock()
+	store[path] = item{value: value, text: text}
+	storeMu.Unlock()
 }
 
+func getItem(path objectpath) item {
+	storeMu.RLock()
+	defer storeMu.RUnlock()
+	it, ok := store[path]
+	if !ok {
+		return item{value: invalidVariant, text: invalidText}
+	}
+	return it
+}
+
+// ---- leaf object methods ----
+
 func (f objectpath) GetValue() (dbus.Variant, *dbus.Error) {
-	log.Debug("GetValue() called for ", f)
-	log.Debug("...returning ", victronValues[0][f])
-	return victronValues[0][f], nil
+	it := getItem(f)
+	log.Debug("GetValue() called for ", f, " returning ", it.value)
+	return it.value, nil
 }
+
 func (f objectpath) GetText() (string, *dbus.Error) {
-	log.Debug("GetText() called for ", f)
-	log.Debug("...returning ", victronValues[1][f])
-	// Why does this end up ""SOMEVAL"" ... trim it I guess
-	return strings.Trim(victronValues[1][f].String(), "\""), nil
+	it := getItem(f)
+	log.Debug("GetText() called for ", f, " returning ", it.text)
+	if s, ok := it.text.Value().(string); ok {
+		return s, nil
+	}
+	return "---", nil
 }
+
+func (f objectpath) SetValue(v dbus.Variant) (int32, *dbus.Error) {
+	return -1, nil // read-only meter, vedbus convention: non-zero = refused
+}
+
+// ---- root object methods ----
+
+type rootObject struct{}
+
+// GetItems returns {path: {"Value": v, "Text": s}} for all paths.
+func (rootObject) GetItems() (map[string]map[string]dbus.Variant, *dbus.Error) {
+	storeMu.RLock()
+	defer storeMu.RUnlock()
+	items := make(map[string]map[string]dbus.Variant, len(store))
+	for p, it := range store {
+		items[string(p)] = map[string]dbus.Variant{"Value": it.value, "Text": it.text}
+	}
+	log.Debug("GetItems() called, returning ", len(items), " items")
+	return items, nil
+}
+
+// GetValue on "/" returns {relative path: value}, the legacy bulk read.
+func (rootObject) GetValue() (dbus.Variant, *dbus.Error) {
+	storeMu.RLock()
+	defer storeMu.RUnlock()
+	values := make(map[string]dbus.Variant, len(store))
+	for p, it := range store {
+		values[strings.TrimPrefix(string(p), "/")] = it.value
+	}
+	return dbus.MakeVariant(values), nil
+}
+
+// ---- setup ----
 
 func initDbus(conn *dbus.Conn, publishStatics *bool) {
 
@@ -67,6 +154,21 @@ func registerInterfaces(conn *dbus.Conn) {
 		return
 	}
 
+	// Export all objects BEFORE requesting the name: as soon as the name
+	// appears, dbus-flashmq/systemcalc call GetItems/GetValue and must not
+	// hit "NoSuchObject".
+	allPaths := append(append([]dbus.ObjectPath{}, basicPaths...), updatingPaths...)
+	for i, s := range allPaths {
+		log.Debug("Registering dbus path #", i, ": ", s)
+		if err := conn.Export(objectpath(s), s, busItemIface); err != nil {
+			log.Warn("Failed to register BusItem interface: ", s, ": ", err)
+		}
+	}
+	if err := conn.Export(rootObject{}, "/", busItemIface); err != nil {
+		log.Warn("Failed to register root BusItem interface: ", err)
+	}
+	exportIntrospection(conn, allPaths)
+
 	// Some of the victron stuff requires it be called grid.cgwacs... using the only known valid value (from the simulator)
 	// This can _probably_ be changed as long as it matches com.victronenergy.grid.cgwacs_*
 	reply, err := conn.RequestName("com.victronenergy.grid.cgwacs_vzTWO",
@@ -82,131 +184,84 @@ func registerInterfaces(conn *dbus.Conn) {
 	}
 
 	log.Infof("DBUS: Names = %v \n", conn.Names())
+}
 
-	for i, s := range basicPaths {
-		log.Debug("Registering dbus update path #", i, ": ", s)
-		exportInterface(conn, s)
+// exportIntrospection makes the whole tree browsable ("/", "/Ac", "/Ac/L1", leaves),
+// like vedbus does, so tools such as dbus-spy and `dbus -y <svc>` can walk it.
+func exportIntrospection(conn *dbus.Conn, leaves []dbus.ObjectPath) {
+	children := map[string]map[string]bool{"/": {}}
+	isLeaf := map[string]bool{}
+	for _, l := range leaves {
+		isLeaf[string(l)] = true
+		parts := strings.Split(strings.TrimPrefix(string(l), "/"), "/")
+		parent := "/"
+		for _, p := range parts {
+			if children[parent] == nil {
+				children[parent] = map[string]bool{}
+			}
+			children[parent][p] = true
+			if parent == "/" {
+				parent = "/" + p
+			} else {
+				parent = parent + "/" + p
+			}
+		}
 	}
 
-	for i, s := range updatingPaths {
-		log.Debug("Registering dbus update path #", i, ": ", s)
-		exportInterface(conn, s)
+	nodes := map[string]bool{"/": true}
+	for n := range children {
+		nodes[n] = true
+	}
+	for l := range isLeaf {
+		nodes[l] = true
+	}
+
+	for n := range nodes {
+		var b strings.Builder
+		b.WriteString("<node>")
+		if n == "/" {
+			b.WriteString(introRoot)
+		} else if isLeaf[n] {
+			b.WriteString(introLeaf)
+		}
+		b.WriteString(introspect.IntrospectDataString)
+		names := make([]string, 0, len(children[n]))
+		for c := range children[n] {
+			names = append(names, c)
+		}
+		sort.Strings(names)
+		for _, c := range names {
+			b.WriteString(`<node name="` + c + `"/>`)
+		}
+		b.WriteString("</node>")
+		if err := conn.Export(introspect.Introspectable(b.String()), dbus.ObjectPath(n), "org.freedesktop.DBus.Introspectable"); err != nil {
+			log.Warn("Failed to register Introspectable interface: ", n, ": ", err)
+		}
 	}
 }
 
-func exportInterface(conn *dbus.Conn, s dbus.ObjectPath) {
-	err := conn.Export(objectpath(s), s, "com.victronenergy.BusItem")
-	if err != nil {
-		log.Debug("Failed to register BusItem Interface: ", s)
-	}
-
-	err = conn.Export(introspect.Introspectable(intro), s, "org.freedesktop.DBus.Introspectable")
-	if err != nil {
-		log.Debug("Failed to register Introspectable Interface: ", s)
-	}
-
+func setStatic(path objectpath, value interface{}, text string) {
+	setItem(path, dbus.MakeVariant(value), dbus.MakeVariant(text))
 }
 
 func initDbusVariants() {
 
 	// Need to implement following paths:
 	// https://github.com/victronenergy/venus/wiki/dbus#grid-meter
-	// also in system.py
-	victronValues[0]["/Connected"] = dbus.MakeVariant(1)
-	victronValues[1]["/Connected"] = dbus.MakeVariant("1")
-
-	victronValues[0]["/CustomName"] = dbus.MakeVariant("Grid meter")
-	victronValues[1]["/CustomName"] = dbus.MakeVariant("Grid meter")
-
-	victronValues[0]["/DeviceInstance"] = dbus.MakeVariant(30)
-	victronValues[1]["/DeviceInstance"] = dbus.MakeVariant("30")
-
-	// also in system.py
-	victronValues[0]["/DeviceType"] = dbus.MakeVariant(71)
-	victronValues[1]["/DeviceType"] = dbus.MakeVariant("71")
-
-	victronValues[0]["/ErrorCode"] = dbus.MakeVariantWithSignature(0, dbus.SignatureOf(123))
-	victronValues[1]["/ErrorCode"] = dbus.MakeVariant("0")
-
-	victronValues[0]["/FirmwareVersion"] = dbus.MakeVariant(2)
-	victronValues[1]["/FirmwareVersion"] = dbus.MakeVariant("2")
-
-	// also in system.py
-	victronValues[0]["/Mgmt/Connection"] = dbus.MakeVariant("/dev/ttyUSB2")
-	victronValues[1]["/Mgmt/Connection"] = dbus.MakeVariant("/dev/ttyUSB2")
-
-	victronValues[0]["/Mgmt/ProcessName"] = dbus.MakeVariant("/opt/color-control/dbus-cgwacs/dbus-cgwacs")
-	victronValues[1]["/Mgmt/ProcessName"] = dbus.MakeVariant("/opt/color-control/dbus-cgwacs/dbus-cgwacs")
-
-	victronValues[0]["/Mgmt/ProcessVersion"] = dbus.MakeVariant(version)
-	victronValues[1]["/Mgmt/ProcessVersion"] = dbus.MakeVariant(version)
-
-	victronValues[0]["/Position"] = dbus.MakeVariantWithSignature(0, dbus.SignatureOf(123))
-	victronValues[1]["/Position"] = dbus.MakeVariant("0")
-
-	// also in system.py
-	victronValues[0]["/ProductId"] = dbus.MakeVariant(45058)
-	victronValues[1]["/ProductId"] = dbus.MakeVariant("45058")
-
-	// also in system.py
-	victronValues[0]["/ProductName"] = dbus.MakeVariant("Grid meter")
-	victronValues[1]["/ProductName"] = dbus.MakeVariant("Grid meter")
-
-	victronValues[0]["/Serial"] = dbus.MakeVariant("BP98305081235")
-	victronValues[1]["/Serial"] = dbus.MakeVariant("BP98305081235")
-
-	// Provide some initial values... note that the values must be a valid format otherwise dbus_systemcalc.py exits like this:
-	// @400000005ecc11bf3782b374   File "/opt/victronenergy/dbus-systemcalc-py/dbus_systemcalc.py", line 386, in _handletimertick
-	// @400000005ecc11bf37aa251c     self._updatevalues()
-	// @400000005ecc11bf380e74cc   File "/opt/victronenergy/dbus-systemcalc-py/dbus_systemcalc.py", line 678, in _updatevalues
-	// @400000005ecc11bf383ab4ec     c = _safeadd(c, p, pvpower)
-	// @400000005ecc11bf386c9674   File "/opt/victronenergy/dbus-systemcalc-py/sc_utils.py", line 13, in safeadd
-	// @400000005ecc11bf387b28ec     return sum(values) if values else None
-	// @400000005ecc11bf38b2bb7c TypeError: unsupported operand type(s) for +: 'int' and 'unicode'
-	//
-	victronValues[0]["/Ac/Power"] = dbus.MakeVariant(0.0)
-	victronValues[1]["/Ac/Power"] = dbus.MakeVariant("0 W")
-	victronValues[0]["/Ac/L1/Power"] = dbus.MakeVariant(0.0)
-	victronValues[1]["/Ac/L1/Power"] = dbus.MakeVariant("0 W")
-	victronValues[0]["/Ac/L2/Power"] = dbus.MakeVariant(0.0)
-	victronValues[1]["/Ac/L2/Power"] = dbus.MakeVariant("0 W")
-	victronValues[0]["/Ac/L3/Power"] = dbus.MakeVariant(0.0)
-	victronValues[1]["/Ac/L3/Power"] = dbus.MakeVariant("0 W")
-
-	victronValues[0]["/Ac/L1/Voltage"] = dbus.MakeVariant(230)
-	victronValues[1]["/Ac/L1/Voltage"] = dbus.MakeVariant("230 V")
-	victronValues[0]["/Ac/L2/Voltage"] = dbus.MakeVariant(230)
-	victronValues[1]["/Ac/L2/Voltage"] = dbus.MakeVariant("230 V")
-	victronValues[0]["/Ac/L3/Voltage"] = dbus.MakeVariant(230)
-	victronValues[1]["/Ac/L3/Voltage"] = dbus.MakeVariant("230 V")
-
-	victronValues[0]["/Ac/L1/Current"] = dbus.MakeVariant(0.0)
-	victronValues[1]["/Ac/L1/Current"] = dbus.MakeVariant("0 A")
-	victronValues[0]["/Ac/L2/Current"] = dbus.MakeVariant(0.0)
-	victronValues[1]["/Ac/L2/Current"] = dbus.MakeVariant("0 A")
-	victronValues[0]["/Ac/L3/Current"] = dbus.MakeVariant(0.0)
-	victronValues[1]["/Ac/L3/Current"] = dbus.MakeVariant("0 A")
-
-	victronValues[0]["/Ac/Energy/Forward"] = dbus.MakeVariant(0.0)
-	victronValues[1]["/Ac/Energy/Forward"] = dbus.MakeVariant("0 kWh")
-	victronValues[0]["/Ac/L1/Energy/Forward"] = dbus.MakeVariant(0.0)
-	victronValues[1]["/Ac/L1/Energy/Forward"] = dbus.MakeVariant("0 kWh")
-	victronValues[0]["/Ac/L2/Energy/Forward"] = dbus.MakeVariant(0.0)
-	victronValues[1]["/Ac/L2/Energy/Forward"] = dbus.MakeVariant("0 kWh")
-	victronValues[0]["/Ac/L3/Energy/Forward"] = dbus.MakeVariant(0.0)
-	victronValues[1]["/Ac/L3/Energy/Forward"] = dbus.MakeVariant("0 kWh")
-
-	victronValues[0]["/Ac/Energy/Reverse"] = dbus.MakeVariant(0.0)
-	victronValues[1]["/Ac/Energy/Reverse"] = dbus.MakeVariant("0 kWh")
-	victronValues[0]["/Ac/L1/Energy/Reverse"] = dbus.MakeVariant(0.0)
-	victronValues[1]["/Ac/L1/Energy/Reverse"] = dbus.MakeVariant("0 kWh")
-	victronValues[0]["/Ac/L2/Energy/Reverse"] = dbus.MakeVariant(0.0)
-	victronValues[1]["/Ac/L2/Energy/Reverse"] = dbus.MakeVariant("0 kWh")
-	victronValues[0]["/Ac/L3/Energy/Reverse"] = dbus.MakeVariant(0.0)
-	victronValues[1]["/Ac/L3/Energy/Reverse"] = dbus.MakeVariant("0 kWh")
-
-	victronValues[0]["/Ac/Frequency"] = dbus.MakeVariant(50.0)
-	victronValues[1]["/Ac/Frequency"] = dbus.MakeVariant("50 Hz")
+	setStatic("/Connected", int32(1), "1")
+	setStatic("/CustomName", "Grid meter", "Grid meter")
+	setStatic("/DeviceInstance", int32(30), "30")
+	setStatic("/DeviceType", int32(71), "71")
+	setStatic("/ErrorCode", int32(0), "0")
+	setStatic("/FirmwareVersion", int32(2), "2")
+	setStatic("/Mgmt/Connection", "/dev/ttyUSB2", "/dev/ttyUSB2")
+	setStatic("/Mgmt/ProcessName", "/opt/color-control/dbus-cgwacs/dbus-cgwacs", "/opt/color-control/dbus-cgwacs/dbus-cgwacs")
+	setStatic("/Mgmt/ProcessVersion", version, version)
+	setStatic("/NrOfPhases", int32(3), "3") // used by gui-v2 for the phase count of grid meters
+	setStatic("/Position", int32(0), "0")
+	setStatic("/ProductId", int32(45058), "45058")
+	setStatic("/ProductName", "Grid meter", "Grid meter")
+	setStatic("/Serial", "BP98305081235", "BP98305081235")
 
 	basicPaths = []dbus.ObjectPath{
 		"/Connected",
@@ -218,6 +273,7 @@ func initDbusVariants() {
 		"/Mgmt/Connection",
 		"/Mgmt/ProcessName",
 		"/Mgmt/ProcessVersion",
+		"/NrOfPhases",
 		"/Position",
 		"/ProductId",
 		"/ProductName",
@@ -246,90 +302,94 @@ func initDbusVariants() {
 		"/Ac/Frequency",
 	}
 
-	//invalid := dbus.MakeVariant([]int32{}) // empty int32 array)
-
-	// invalidate dynamic values
+	// dynamic values start invalid until the first MQTT message arrives
 	for _, s := range updatingPaths {
-		victronValues[1][objectpath(s)] = dbus.MakeVariant([]int32{})
-		victronValues[0][objectpath(s)] = dbus.MakeVariant([]int32{})
+		setItem(objectpath(s), invalidVariant, invalidText)
 	}
-
 }
 
-func pushSmartmeterData(conn *dbus.Conn, data SmartMeterData) {
+// batch collects changes and emits them once: one ItemsChanged on "/" (for
+// dbus-flashmq and new vedbus clients) plus one PropertiesChanged per path
+// (for older clients such as velib_python's dbusmonitor).
+type batch map[string]map[string]dbus.Variant
 
-	defaultVoltage := 230
-	splittedPower := float64(data.ActualPower / 3)   // split to 3 lines
-	splittedEnergyGridIn := data.GridIn / 3 / 1000   //Wh to kWh and split to 3 lines
-	splittedEnergyGridOut := data.GridOut / 3 / 1000 //Wh to kWh and split to 3 lines
-
-	updateVariant(conn, splittedPower, "W", "/Ac/L1/Power")
-	updateVariant(conn, splittedPower, "W", "/Ac/L2/Power")
-	updateVariant(conn, splittedPower, "W", "/Ac/L3/Power")
-
-	updateVariant(conn, data.GridIn/1000, "kWh", "/Ac/Energy/Forward")  //Wh to kWh
-	updateVariant(conn, data.GridOut/1000, "kWh", "/Ac/Energy/Reverse") //Wh to kWh
-
-	updateVariant(conn, float64(data.ActualPower), "W", "/Ac/Power")
-
-	updateVariant(conn, splittedPower/float64(defaultVoltage), "A", "/Ac/L1/Current")
-	updateVariant(conn, splittedPower/float64(defaultVoltage), "A", "/Ac/L2/Current")
-	updateVariant(conn, splittedPower/float64(defaultVoltage), "A", "/Ac/L3/Current")
-
-	updateVariant(conn, float64(defaultVoltage), "V", "/Ac/L1/Voltage")
-	updateVariant(conn, float64(defaultVoltage), "V", "/Ac/L2/Voltage")
-	updateVariant(conn, float64(defaultVoltage), "V", "/Ac/L3/Voltage")
-
-	updateVariant(conn, splittedEnergyGridIn, "kWh", "/Ac/L1/Energy/Forward")
-	updateVariant(conn, splittedEnergyGridIn, "kWh", "/Ac/L2/Energy/Forward")
-	updateVariant(conn, splittedEnergyGridIn, "kWh", "/Ac/L3/Energy/Forward")
-
-	updateVariant(conn, splittedEnergyGridOut, "kWh", "/Ac/L1/Energy/Reverse")
-	updateVariant(conn, splittedEnergyGridOut, "kWh", "/Ac/L2/Energy/Reverse")
-	updateVariant(conn, splittedEnergyGridOut, "kWh", "/Ac/L3/Energy/Reverse")
-
-	updateVariant(conn, 50.0, "Hz", "/Ac/Frequency")
-
+func (b batch) set(path string, value, text dbus.Variant) {
+	setItem(objectpath(path), value, text)
+	b[path] = map[string]dbus.Variant{"Value": value, "Text": text}
 }
 
-func pushStaticData(conn *dbus.Conn) {
+func (b batch) setFloat(path string, value float64, unit string) {
+	b.set(path, dbus.MakeVariant(value), dbus.MakeVariant(fmt.Sprintf("%.2f", value)+unit))
+}
 
-	for _, s := range basicPaths {
-		log.Debug("Registering dbus basic path: ", s)
-		emit := make(map[string]dbus.Variant)
-		emit["Text"] = victronValues[1][objectpath(s)]
-		emit["Value"] = victronValues[0][objectpath(s)]
-		err := conn.Emit(s, "com.victronenergy.BusItem.PropertiesChanged", emit)
-		if err != nil {
-			log.Debug("Fail to register dbus basic path: ", s)
+func (b batch) emit(conn *dbus.Conn) {
+	if conn == nil || len(b) == 0 {
+		return
+	}
+	if err := conn.Emit("/", busItemIface+".ItemsChanged", map[string]map[string]dbus.Variant(b)); err != nil {
+		log.Debug("Failed to emit ItemsChanged: ", err)
+	}
+	for path, props := range b {
+		if err := conn.Emit(dbus.ObjectPath(path), busItemIface+".PropertiesChanged", props); err != nil {
+			log.Debug("Failed to emit PropertiesChanged for ", path, ": ", err)
 		}
 	}
 }
 
-func updateVariant(conn *dbus.Conn, value float64, unit string, path string) {
-	/* Write dbus Values to Victron handler */
-	emit := make(map[string]dbus.Variant)
-	emit["Text"] = dbus.MakeVariant(fmt.Sprintf("%.2f", value) + unit)
-	emit["Value"] = dbus.MakeVariant(value)
-	victronValues[0][objectpath(path)] = emit["Value"]
-	victronValues[1][objectpath(path)] = emit["Text"]
-	err := conn.Emit(dbus.ObjectPath(path), "com.victronenergy.BusItem.PropertiesChanged", emit)
-	if err != nil {
-		log.Debug("Fail to emit signal for dbus basic path: ", path)
+func pushSmartmeterData(conn *dbus.Conn, data SmartMeterData) {
+
+	const defaultVoltage = 230.0
+	power := float64(data.ActualPower)
+	splittedPower := power / 3                       // split to 3 lines (float, no integer truncation)
+	splittedEnergyGridIn := data.GridIn / 3 / 1000   // Wh to kWh and split to 3 lines
+	splittedEnergyGridOut := data.GridOut / 3 / 1000 // Wh to kWh and split to 3 lines
+
+	b := batch{}
+	b.setFloat("/Ac/Power", power, "W")
+	b.setFloat("/Ac/L1/Power", splittedPower, "W")
+	b.setFloat("/Ac/L2/Power", splittedPower, "W")
+	b.setFloat("/Ac/L3/Power", splittedPower, "W")
+
+	b.setFloat("/Ac/Energy/Forward", data.GridIn/1000, "kWh")
+	b.setFloat("/Ac/Energy/Reverse", data.GridOut/1000, "kWh")
+
+	b.setFloat("/Ac/L1/Current", splittedPower/defaultVoltage, "A")
+	b.setFloat("/Ac/L2/Current", splittedPower/defaultVoltage, "A")
+	b.setFloat("/Ac/L3/Current", splittedPower/defaultVoltage, "A")
+
+	b.setFloat("/Ac/L1/Voltage", defaultVoltage, "V")
+	b.setFloat("/Ac/L2/Voltage", defaultVoltage, "V")
+	b.setFloat("/Ac/L3/Voltage", defaultVoltage, "V")
+
+	b.setFloat("/Ac/L1/Energy/Forward", splittedEnergyGridIn, "kWh")
+	b.setFloat("/Ac/L2/Energy/Forward", splittedEnergyGridIn, "kWh")
+	b.setFloat("/Ac/L3/Energy/Forward", splittedEnergyGridIn, "kWh")
+
+	b.setFloat("/Ac/L1/Energy/Reverse", splittedEnergyGridOut, "kWh")
+	b.setFloat("/Ac/L2/Energy/Reverse", splittedEnergyGridOut, "kWh")
+	b.setFloat("/Ac/L3/Energy/Reverse", splittedEnergyGridOut, "kWh")
+
+	b.setFloat("/Ac/Frequency", 50.0, "Hz")
+
+	b.emit(conn)
+}
+
+func pushStaticData(conn *dbus.Conn) {
+	b := batch{}
+	for _, s := range basicPaths {
+		it := getItem(objectpath(s))
+		b.set(string(s), it.value, it.text)
 	}
+	b.emit(conn)
 }
 
 func invalidateData(conn *dbus.Conn) {
 	log.Info("DBUS: Invalidating data")
 
+	// update the store too, so GetValue/GetItems also report "invalid"
+	b := batch{}
 	for _, path := range updatingPaths {
-		emit := make(map[string]dbus.Variant)
-		emit["Text"] = dbus.MakeVariant([]int32{})
-		emit["Value"] = dbus.MakeVariant([]int32{})
-		err := conn.Emit(path, "com.victronenergy.BusItem.PropertiesChanged", emit)
-		if err != nil {
-			log.Debug("Fail to emit signal for dbus basic path: ", path)
-		}
+		b.set(string(path), invalidVariant, invalidText)
 	}
-
+	b.emit(conn)
 }
