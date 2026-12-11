@@ -48,7 +48,7 @@ Decide for each one whether the migration fixes it or deliberately keeps it. **F
 
 ### Details of the open findings
 
-Found on 2026-10-25 while writing this documentation; not fixed in v1.0.1. K1 and K2 are fixed on branch `fix/dbus-root-getitems` (not released yet); their details below describe the code up to v1.0.1.
+Found on 2026-10-25 while writing this documentation; not fixed in v1.0.1. K1 and K2 are fixed in v1.1.0; their details below describe the code up to v1.0.1.
 
 #### K1: concurrent access to `victronValues` (high)
 

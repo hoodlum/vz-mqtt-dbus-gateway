@@ -66,7 +66,7 @@ Victron's convention for "no valid value" is an **empty array** (`ai`, `[]int32{
 - **Watchdog (10 s without a message) and shutdown:** `ItemsChanged` and `PropertiesChanged` with `Value = []` and `Text = "---"` on every dynamic path; the stored values become invalid as well.
 - **Static paths are never invalidated** (like Victron's own services; commit `c8c3075`).
 
-History: `nil` → empty string `""` → empty `int32` array; text `---` since branch `fix/dbus-root-getitems` (before, the text was an empty array too) (commits `d2d6736`, `0eae967` "mimic the official victron invalidation of values"). The empty array is the convention of Victron's own services (`vedbus`).
+History: `nil` → empty string `""` → empty `int32` array; text `---` since v1.1.0 (before, the text was an empty array too) (commits `d2d6736`, `0eae967` "mimic the official victron invalidation of values"). The empty array is the convention of Victron's own services (`vedbus`).
 
 Invalidation also updates the value store, so `GetValue`/`GetItems` report invalid as well (fixed; before, only the signal was sent and `GetValue` kept the last value). The store is guarded by a `sync.RWMutex`, because godbus serves method calls on its own goroutines.
 

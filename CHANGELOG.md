@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v1.1.0 (2026-12-11)
 
 ### Fixes
 - The grid meter now shows up on the Venus MQTT broker, and with it in gui-v2 in the browser (which showed `--` W), Node-RED and Home Assistant via Venus MQTT. `dbus-flashmq` discovers a service only through `GetItems` on `/`, which the gateway didn't implement. The root object `/` now has `GetItems`, `GetValue` and the `ItemsChanged` signal (like Victron's `vedbus`). All objects are exported before the D-Bus name is requested, because dbus-flashmq asks only once.

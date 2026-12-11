@@ -1,6 +1,6 @@
 # vz-mqtt-dbus-gateway: handover documentation
 
-*Status: v1.0.1, 2026-10-25. Written for a migration of the service. Covers this service only.*
+*Status: v1.1.0, 2026-12-11 (written for v1.0.1 on 2026-10-25). Written for a migration of the service. Covers this service only.*
 
 ## What the service does
 
@@ -39,7 +39,7 @@ smart meter ──> (publisher, not in this repo) ──MQTT──> vz-mqtt-dbus
 
 ## Open findings (2026-10-25, updated 2026-12-10)
 
-Found while writing this documentation. K1 and K2 are fixed on branch `fix/dbus-root-getitems` (not released yet), together with K4 and K9 (grid meter missing on MQTT / gui-v2). K3 is still open. Details, evidence and proposed fixes: [migration-guide.md](migration-guide.md#details-of-the-open-findings).
+Found while writing this documentation. K1 and K2 are fixed in v1.1.0, together with K4 and K9 (grid meter missing on MQTT / gui-v2). K3 is still open. Details, evidence and proposed fixes: [migration-guide.md](migration-guide.md#details-of-the-open-findings).
 
 | # | Severity | Finding | Effect on ESS |
 |---|---|---|---|
