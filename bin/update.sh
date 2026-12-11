@@ -2,13 +2,14 @@
 # Install a vz-mqtt-dbus-gateway release on the Venus and restart the gateway.
 #
 # Layout in $DIR:
-#   vz-mqtt-dbus-gateway            symlink, the path startup.sh runs
-#   vz-mqtt-dbus-gateway-vX.Y.Z     the release binaries (current and previous)
-#   vz-mqtt-dbus-gateway.previous   symlink to the version before the last switch
+#   vz-mqtt-dbus-gateway            symlink, the stable path that startup.sh runs
+#   vz-mqtt-dbus-gateway-vX.Y.Z     the release binaries (the active one and the one before)
 #
 # Usage:
 #   update.sh [-f] [vX.Y.Z]   install the latest release (or the given tag); -f reinstalls
-#   update.sh -r              switch back to the previous version
+#
+# Roll back by hand: ln -sfn vz-mqtt-dbus-gateway-vX.Y.Z vz-mqtt-dbus-gateway
+# and kill the gateway, or run update.sh with the older tag.
 #
 # The startup.sh loop restarts the gateway after the kill: ESS has no grid
 # meter for about 10-15 s.
@@ -19,23 +20,20 @@ DIR=${DIR:-/data/vz-mqtt-dbus-gateway}   # override for tests only
 BIN=vz-mqtt-dbus-gateway
 ARCH=linux_armv7
 LINK="$DIR/$BIN"
-PREV="$DIR/$BIN.previous"
 
 FORCE=0
-ROLLBACK=0
-while getopts "fr" opt; do
+while getopts "f" opt; do
 	case $opt in
 	f) FORCE=1 ;;
-	r) ROLLBACK=1 ;;
-	*) sed -n '9,11p' "$0"; exit 2 ;;
+	*) sed -n '8,9p' "$0"; exit 2 ;;
 	esac
 done
 shift $((OPTIND - 1))
 
-# replace a symlink atomically (rename over the old one)
-set_link() { # $1 = target (file name in $DIR), $2 = link path
-	ln -sfn "$1" "$2.tmp"
-	mv -f "$2.tmp" "$2"
+# point the link to $1 atomically (rename over the old link)
+set_link() { # $1 = target, a file name in $DIR
+	ln -sfn "$1" "$LINK.tmp"
+	mv -f "$LINK.tmp" "$LINK"
 }
 
 restart() {
@@ -49,20 +47,16 @@ restart() {
 	fi
 }
 
-# switch the link to $1, remember the old target, keep only these two versions
+# switch the link to $1; keep $1 and the version it replaces, remove older -v* binaries
 switch_to() {
 	OLD=$(readlink "$LINK" || true)
-	set_link "$1" "$LINK"
-	if [ -n "$OLD" ] && [ "$OLD" != "$1" ]; then
-		set_link "$OLD" "$PREV"
-	fi
-	KEEP_PREV=$(readlink "$PREV" 2>/dev/null || true)
+	set_link "$1"
 	for f in "$DIR/$BIN"-v*; do
 		[ -f "$f" ] || continue
 		n=${f##*/}
-		[ "$n" = "${1##*/}" ] || [ "$n" = "${KEEP_PREV##*/}" ] || { echo "removing $n"; rm -f "$f"; }
+		[ "$n" = "$1" ] || [ "$n" = "${OLD##*/}" ] || { echo "removing $n"; rm -f "$f"; }
 	done
-	echo "active: $1, previous: ${KEEP_PREV:-none}"
+	echo "active: $1, before: ${OLD:-none}"
 	restart
 }
 
@@ -72,15 +66,7 @@ if [ -f "$LINK" ] && [ ! -L "$LINK" ]; then
 	V=${V:-unknown}
 	echo "migrating plain binary ($V) to $BIN-$V + symlink"
 	cp -p "$LINK" "$DIR/$BIN-$V"
-	set_link "$BIN-$V" "$LINK"
-fi
-
-if [ "$ROLLBACK" = 1 ]; then
-	T=$(readlink "$PREV" 2>/dev/null || true)
-	case $T in /*) P=$T ;; *) P=$DIR/$T ;; esac
-	[ -n "$T" ] && [ -f "$P" ] || { echo "no previous version"; exit 1; }
-	switch_to "$T"
-	exit 0
+	set_link "$BIN-$V"
 fi
 
 TAG=${1:-}
