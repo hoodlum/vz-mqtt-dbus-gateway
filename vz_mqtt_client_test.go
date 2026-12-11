@@ -78,11 +78,23 @@ func startSession(t *testing.T, username, password string) (net.Conn, *packets.C
 	return server, connect, returned
 }
 
+// sessionReturnTimeout is above the first pinger tick of paho v0.11.0
+// (keepalive 30 s / 4 = 7.5 s). If the connection breaks before paho's
+// pinger goroutine has started, PingHandler.Stop() is a no-op, the pinger
+// only ends at its first tick, and paho calls OnClientError only after all
+// its workers have ended. That's rare (about 1 in 5000 runs), but with a
+// 2 s timeout it made the test flaky (CI run 48812782811).
+const sessionReturnTimeout = 10 * time.Second
+
 func waitReturned(t *testing.T, returned chan struct{}) {
 	t.Helper()
+	start := time.Now()
 	select {
 	case <-returned:
-	case <-time.After(2 * time.Second):
+		if d := time.Since(start); d > time.Second {
+			t.Logf("runMqttSession returned after %v (late paho pinger stop)", d.Round(time.Millisecond))
+		}
+	case <-time.After(sessionReturnTimeout):
 		t.Fatal("runMqttSession did not return after the connection was lost")
 	}
 }
