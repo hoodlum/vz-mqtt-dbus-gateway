@@ -93,11 +93,11 @@ On the Venus (or a Venus OS test device), compare the old and the new service wi
 
 ## Cut-over plan
 
-1. **Prepare:** build and verify the new binary (checksum), keep the current one as `*.bak`, write down the exact rollback command.
+1. **Prepare:** build and verify the new binary (checksum), keep the current one (with the symlink layout it stays as `vz-mqtt-dbus-gateway-vX.Y.Z`), write down the exact rollback command.
 2. **Announce:** the owner agrees on the time. ESS will have no grid meter for a short time.
 3. **Switch:** only one service may own the name (I7). Stop the old one completely (including its supervisor loop) before the new one starts, or swap the binary behind the same `startup.sh`.
 4. **Verify:** health checks from [operations.md](operations.md#health-checks), then acceptance tests 2–4.
-5. **Roll back** at the first deviation in `/Ac/Power` or ESS behaviour: restore `*.bak`, kill the process, verify again.
+5. **Roll back** at the first deviation in `/Ac/Power` or ESS behaviour: point the symlink back at the old binary, kill the process, verify again.
 6. **Clean up** after a stable observation period: remove the backups and update `startup.sh` and these docs.
 
 ## Things outside this repository
@@ -109,4 +109,4 @@ On the Venus (or a Venus OS test device), compare the old and the new service wi
 | Log store | `192.168.178.3:514` (UDP syslog) | e.g. VictoriaLogs |
 | `/data/rc.local`, `/data/vz-mqtt-dbus-gateway/startup.sh` | Venus | the effective runtime configuration |
 | `deploy-armv7.bat` | local, gitignored | contains the SSH key path |
-| The owner's update script | owner's machine | used to deploy v1.0.1 |
+| `/data/vz-mqtt-dbus-gateway/update.sh` | Venus | copy of `bin/update.sh` (since 2026-12-11; before, the owner's own script without symlinks) |

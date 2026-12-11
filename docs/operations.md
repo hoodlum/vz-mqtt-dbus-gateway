@@ -21,8 +21,8 @@
 |---|---|
 | Host | `venus.local`, SSH as `root` with the key `c:\Work.001\Cloud\sst77\sst77.id_rsa` |
 | Directory | `/data/vz-mqtt-dbus-gateway/` (`/data` survives Venus OS firmware updates) |
-| Binary | `vz-mqtt-dbus-gateway` (release), optionally `vz-mqtt-dbus-gateway-debug` (from `deploy-armv7.bat`) |
-| Start chain | `/data/rc.local` (run at boot by Venus OS) → `/data/vz-mqtt-dbus-gateway/startup.sh` → binary |
+| Binary | `vz-mqtt-dbus-gateway`, a symlink to the release binary `vz-mqtt-dbus-gateway-vX.Y.Z` (see [Deployment](#deployment-on-the-venus)); optionally `vz-mqtt-dbus-gateway-debug` (from `deploy-armv7.bat`) |
+| Start chain | `/data/rc.local` (run at boot by Venus OS) → `/data/vz-mqtt-dbus-gateway/startup.sh` → symlink → binary |
 | Supervisor | `startup.sh`: `while true; do <binary> <flags>; sleep 10; done` |
 | Local log | `/data/vz-mqtt-dbus-gateway/vz-mqtt-dbus-gateway.log` (output redirect outside the binary) |
 | Remote log | syslog UDP `192.168.178.3:514`, app name `vz-mqtt-dbus-gateway` |
@@ -78,22 +78,54 @@ SemVer: removing or renaming a flag, or changing the D-Bus contract, is a breaki
 
 Only after approval. ESS has no grid meter for about 10–15 s.
 
-```sh
-# local: verified binary from the release tarball
-scp -i <key> vz-mqtt-dbus-gateway root@venus.local:/data/vz-mqtt-dbus-gateway/vz-mqtt-dbus-gateway.new
+### Layout (since 2026-12-11, v1.1.0)
 
-# on the Venus
-cd /data/vz-mqtt-dbus-gateway
-echo "<sha256>  vz-mqtt-dbus-gateway.new" | sha256sum -c
-chmod +x vz-mqtt-dbus-gateway.new && ./vz-mqtt-dbus-gateway.new --version
-cp -p vz-mqtt-dbus-gateway vz-mqtt-dbus-gateway.<old-version>.bak
-mv vz-mqtt-dbus-gateway.new vz-mqtt-dbus-gateway
-kill $(pidof vz-mqtt-dbus-gateway)     # startup.sh restarts the new binary after 10 s
+```
+/data/vz-mqtt-dbus-gateway/
+├── startup.sh                      restart loop, runs the symlink below
+├── update.sh                       copy of bin/update.sh from this repository
+├── vz-mqtt-dbus-gateway  ->  vz-mqtt-dbus-gateway-v1.1.0
+├── vz-mqtt-dbus-gateway-v1.1.0     the active release binary
+└── vz-mqtt-dbus-gateway.log
 ```
 
-The owner also has their own update script, which isn't in the repository. In Claude Code's auto mode, remote commands that change files on the Venus are blocked; the owner runs them.
+`startup.sh` always runs the symlink, so its path never changes. Each release lives in its own file named after the tag. A switch only replaces the link (atomic rename); the file of the running binary is never written, so there is no "Text file busy".
 
-**Rollback:** `mv vz-mqtt-dbus-gateway.<old-version>.bak vz-mqtt-dbus-gateway && kill $(pidof vz-mqtt-dbus-gateway)`.
+### Update with `update.sh`
+
+```sh
+cd /data/vz-mqtt-dbus-gateway
+./update.sh              # latest GitHub release
+./update.sh v1.1.0       # a given release (also for rollback)
+./update.sh -f           # reinstall the installed version
+```
+
+The script (`bin/update.sh` in this repository, copied to the Venus by hand):
+
+1. Finds the latest release tag via the GitHub API (or takes the given one); stops if it's already installed (unless `-f`).
+2. Downloads the `linux_armv7` tarball and `checksums.txt` into a temporary folder and verifies the checksum.
+3. Writes the binary as `vz-mqtt-dbus-gateway-<tag>` (via a temporary name), points the symlink at it, and deletes older `-v*` binaries except the one that was active before.
+4. Kills the gateway; `startup.sh` starts the new version after 10 s.
+
+A plain binary (the layout before 2026-12-11) is migrated once: it's copied to `vz-mqtt-dbus-gateway-<its version>` and replaced by the symlink. For tests, `DIR=<folder>` and `NO_RESTART=1` run the script in another folder without killing anything.
+
+The Venus needs internet access for the download. If the script on the Venus changes, copy `bin/update.sh` there again and keep a backup of the old one.
+
+### Rollback
+
+Either install the older release with `./update.sh vX.Y.Z` (downloads it again), or, if its binary is still in the folder:
+
+```sh
+cd /data/vz-mqtt-dbus-gateway
+ln -sfn vz-mqtt-dbus-gateway-vX.Y.Z vz-mqtt-dbus-gateway
+kill $(pidof vz-mqtt-dbus-gateway)      # startup.sh starts it after 10 s
+```
+
+Never point the link at a file you haven't checked (`./<file> --version`): if the target is missing or broken, `startup.sh` fails every 10 s and ESS has no grid meter.
+
+### Testing a dev build
+
+`deploy-armv7.bat` (local, gitignored) copies a build to `vz-mqtt-dbus-gateway-debug`. A second instance can't run next to the production one (the D-Bus name is taken). To test it without touching ESS, run it against a private `dbus-daemon` in `/tmp` with `DBUS_SYSTEM_BUS_ADDRESS` and its own `--clientid` (done on 2026-12-11 for v1.1.0). To run it in production, point the symlink at it, which is an exception to the "CI releases only" rule and needs the owner's approval.
 
 ## Health checks
 

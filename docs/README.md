@@ -34,7 +34,8 @@ smart meter ──> (publisher, not in this repo) ──MQTT──> vz-mqtt-dbus
 | Input | MQTT v5, broker `192.168.178.3:1883`, topic `/smartmeter1/power`, JSON |
 | Output | D-Bus system bus, service `com.victronenergy.grid.cgwacs_vzTWO`, interface `com.victronenergy.BusItem` |
 | Logs | stdout/stderr (logrus text, microseconds) and optionally RFC 5424 syslog over UDP (`192.168.178.3:514`) |
-| Runtime | `/data/rc.local` → `/data/vz-mqtt-dbus-gateway/startup.sh` (restart loop) → binary |
+| Runtime | `/data/rc.local` → `/data/vz-mqtt-dbus-gateway/startup.sh` (restart loop) → symlink `vz-mqtt-dbus-gateway` → `vz-mqtt-dbus-gateway-vX.Y.Z` |
+| Deploy | `update.sh` on the Venus (`bin/update.sh`), see [operations.md](operations.md#deployment-on-the-venus) |
 | Release | Git tag `vX.Y.Z` → GitHub Actions → GoReleaser v2 → GitHub release with tarballs and `checksums.txt` |
 
 ## Open findings (2026-10-25, updated 2026-12-10)

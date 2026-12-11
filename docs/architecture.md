@@ -46,6 +46,7 @@ Payloads that aren't valid JSON are dropped silently. Valid JSON with missing fi
 | `build.sh` | Manual armv7 build with version ldflags into `dist/` |
 | `.goreleaser.yaml`, `.github/workflows/ci.yml` | Release build and CI, see [operations.md](operations.md) |
 | `bin/startup.sh` | Example of the restart loop. **Outdated**; the copy on the Venus is the one that's used. |
+| `bin/update.sh` | Installs a release on the Venus behind the `vz-mqtt-dbus-gateway` symlink and restarts the gateway, see [operations.md](operations.md#deployment-on-the-venus) |
 
 There is a single `main` package and no internal package structure. State lives in package-level variables (`store` with `storeMu`, `basicPaths`, `updatingPaths`, `version`, …).
 
