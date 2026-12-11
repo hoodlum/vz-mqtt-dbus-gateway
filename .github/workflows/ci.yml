@@ -26,8 +26,15 @@ jobs:
         with:
           go-version: '1.26'
 
+      - name: Install dbus-daemon
+        run: command -v dbus-daemon || (sudo apt-get update && sudo apt-get install -y dbus)
+
+      # -race needs CGO (default on ubuntu); REQUIRE_DBUS=1 makes the D-Bus
+      # contract tests fail instead of skip if dbus-daemon is missing
       - name: Test
-        run: go test -v ./...
+        env:
+          REQUIRE_DBUS: '1'
+        run: go test -race -v ./...
 
       - name: Build
         run: sh build.sh

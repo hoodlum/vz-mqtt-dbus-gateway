@@ -56,7 +56,7 @@ Found on 2026-10-25 while writing this documentation; not fixed in v1.0.1. K1 an
 - **Evidence:** `victronValues` is a plain `map[int]map[objectpath]dbus.Variant` (`victronDbusClient.go`). The dispatcher goroutine writes it in `updateVariant` for every message (19 paths, two entries each). `objectpath.GetValue`/`GetText` read it. godbus v5.1.0 runs every incoming method call in its own goroutine (`conn.go:435`: `go conn.handleCall(msg)`). There's no mutex.
 - **Impact:** the Go runtime detects concurrent map reads and writes and aborts the process with `fatal error: concurrent map read and map write`. `recover` can't catch that. Every `GetValue`/`GetText` call (Venus OS services reading the paths, the GUI, `dbus-spy`, `dbus -y`) can collide with a write; the risk grows with the number of calls. How often Venus OS calls `GetValue` instead of following the signals hasn't been measured. After an abort, `startup.sh` restarts the gateway after 10 s; ESS has no grid meter during that time. Check the log store for this message to see whether it has happened.
 - **Fix:** a `sync.RWMutex` around every access to `victronValues` (write lock in `updateVariant` and the invalidation, read lock in `GetValue`/`GetText`). Alternatively, one goroutine owns the values and answers via channels, or the values are stored in an `atomic.Value` per path.
-- **Test:** a test that calls `GetValue` in parallel with `pushSmartmeterData`, run with `go test -race`. The race detector needs CGO and a C compiler; on Windows without one, run it in CI (`ubuntu-latest`, `CGO_ENABLED=1`).
+- **Test:** a test that calls `GetValue` in parallel with `pushSmartmeterData`, run with `go test -race`. The race detector needs CGO and a C compiler; on Windows without one, run it in CI (`ubuntu-latest`, `CGO_ENABLED=1`). Done: `TestConcurrentAccess`, CI runs `go test -race`.
 
 #### K2: invalidation leaves the stored values (medium)
 
@@ -78,7 +78,8 @@ Automated (existing tests, extend for the new implementation):
 
 - MQTT session against a fake broker: message forwarded, return on connection loss, return on server DISCONNECT, credentials only when set (`vz_mqtt_client_test.go`).
 - Syslog format and UDP delivery (`syslog_test.go`); version resolution (`version_test.go`).
-- **Add:** the D-Bus path table and computations for a fixed input (golden values for all 33 paths, including invalid states).
+- D-Bus contract against a private `dbus-daemon` (`victronDbusClient_test.go`): all 33 paths in `GetItems` with signature `a{sa{sv}}`, root `GetValue`, one `ItemsChanged` plus one `PropertiesChanged` per path for every update, computed values for a fixed input (601 W → 200.33 W per phase), invalidation (empty array, `---`, static paths stay valid), `SetValue` refused, introspection tree, concurrent reads under `-race` (K1). Runs in CI; skipped locally without `dbus-daemon`.
+- **Add:** golden values for every path, not only the ones checked today.
 
 On the Venus (or a Venus OS test device), compare the old and the new service with the same input:
 

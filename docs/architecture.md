@@ -42,7 +42,7 @@ Payloads that aren't valid JSON are dropped silently. Valid JSON with missing fi
 | `watchdog.go` | Timer that fires when no message arrived within the interval (`time.AfterFunc`, reset per message) |
 | `syslog.go` | logrus hook that sends RFC 5424 messages over UDP with microsecond UTC timestamps |
 | `version.go` | `version`/`commit`/`date` (set via `-ldflags`), fallback from the embedded build info, `versionString()` |
-| `*_test.go` | Tests: MQTT session against a fake broker over `net.Pipe()` (message, connection loss, server disconnect, credentials), syslog format and UDP, version resolution |
+| `*_test.go` | Tests: MQTT session against a fake broker over `net.Pipe()` (message, connection loss, server disconnect, credentials), syslog format and UDP, version resolution, and the D-Bus contract against a private `dbus-daemon` (`victronDbusClient_test.go`: `GetItems`/`GetValue` on `/`, values and signals per update, invalidation, `SetValue`, introspection, concurrent reads). The D-Bus tests skip without `dbus-daemon` (e.g. on Windows); CI installs it, sets `REQUIRE_DBUS=1` and runs everything with `-race` |
 | `build.sh` | Manual armv7 build with version ldflags into `dist/` |
 | `.goreleaser.yaml`, `.github/workflows/ci.yml` | Release build and CI, see [operations.md](operations.md) |
 | `bin/startup.sh` | Example of the restart loop. **Outdated**; the copy on the Venus is the one that's used. |
